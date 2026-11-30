@@ -14,6 +14,7 @@ import yfinance as yf
 
 from app.core.config import settings
 from app.data.presets import infer_benchmark, normalize_tickers
+from app.data.snapshot_manager import prune_all_snapshots, prune_parquet_snapshots
 
 logger = logging.getLogger(__name__)
 
@@ -31,14 +32,86 @@ class MarketBundle:
     benchmark_ticker: str
     period: str
     source: str                         # "yfinance" | "parquet_cache" | "parquet_stale"
+    snapshot_path: Optional[str] = None
+
+
+_ENGINE_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _get_cache_dir() -> Path:
+    """Resolve cache directory cleanly relative to QuantumEngine root if not absolute."""
+    raw = Path(settings.CACHE_DIR)
+    cache_dir = raw if raw.is_absolute() else (_ENGINE_ROOT / raw)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir
+
+
+def _export_visualization_snapshot(
+    bundle: MarketBundle,
+    active_key: Optional[str] = None,
+) -> Optional[Path]:
+    """Update latest CSV snapshot, archive rolling snapshot, and keep only the latest N snapshots."""
+    if not settings.EXPORT_SNAPSHOT_CSV:
+        return None
+
+    cache_dir = _get_cache_dir()
+    out_path = cache_dir / settings.LATEST_SNAPSHOT_FILE
+
+    frames: Dict[str, pd.Series] = {
+        "Source": pd.Series(bundle.source, index=bundle.close_prices.index),
+        "Period": pd.Series(bundle.period, index=bundle.close_prices.index),
+        f"Benchmark_{bundle.benchmark_ticker}_Close": bundle.benchmark_prices.round(4),
+        f"Benchmark_{bundle.benchmark_ticker}_LogReturn": bundle.benchmark_returns.reindex(
+            bundle.close_prices.index
+        ).round(6),
+    }
+
+    for ticker in bundle.tickers:
+        frames[f"{ticker}_Close"] = bundle.close_prices[ticker].round(4)
+        frames[f"{ticker}_Volume"] = bundle.volumes[ticker].round(0)
+        frames[f"{ticker}_LogReturn"] = bundle.log_returns[ticker].reindex(
+            bundle.close_prices.index
+        ).round(6)
+
+    snapshot_df = pd.DataFrame(frames, index=bundle.close_prices.index)
+    snapshot_df.index.name = "Date"
+
+    try:
+        snapshot_df.to_csv(out_path, index=True, date_format="%Y-%m-%d")
+
+        history_dir = cache_dir / settings.SNAPSHOT_HISTORY_DIR
+        history_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        key_tag = active_key or _dataset_digest(bundle.tickers, bundle.benchmark_ticker, bundle.period)
+        history_path = history_dir / f"snapshot_{stamp}_{key_tag}.csv"
+        seq = 1
+        while history_path.exists():
+            history_path = history_dir / f"snapshot_{stamp}_{key_tag}_{seq:02d}.csv"
+            seq += 1
+        snapshot_df.to_csv(history_path, index=True, date_format="%Y-%m-%d")
+
+        logger.info(
+            "Updated visualization snapshot at %s (%d rows) and archived %s.",
+            out_path,
+            len(snapshot_df),
+            history_path.name,
+        )
+        return out_path
+    except Exception as exc:
+        logger.warning("Could not write visualization snapshot %s: %s", out_path, exc)
+        return None
+
+
+def _dataset_digest(tickers: List[str], benchmark: str, period: str) -> str:
+    """Compute stable short SHA-256 identifier for a (tickers, benchmark, period) query."""
+    key_raw = f"{','.join(sorted(tickers))}|{benchmark}|{period}"
+    return hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:16]
 
 
 def _cache_paths(tickers: List[str], benchmark: str, period: str) -> Tuple[Path, Path]:
     """Generate deterministic parquet paths for prices & volumes."""
-    cache_dir = Path(settings.CACHE_DIR)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    key_raw = f"{','.join(sorted(tickers))}|{benchmark}|{period}"
-    digest = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:16]
+    cache_dir = _get_cache_dir()
+    digest = _dataset_digest(tickers, benchmark, period)
     return (
         cache_dir / f"market_close_{digest}.parquet",
         cache_dir / f"market_volume_{digest}.parquet",
@@ -96,7 +169,7 @@ def sanitize_market_frames(
     volumes: pd.DataFrame,
     tickers: List[str],
     benchmark: str,
-) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]:
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series, pd.DataFrame]:
     """Clean holiday gaps via ffill -> bfill -> dropna and isolate benchmark."""
     # Ensure timezone-naive DatetimeIndex sorted chronologically
     closes = closes.copy()
@@ -145,9 +218,14 @@ def load_market_data(
 ) -> MarketBundle:
     """Load 3-5y daily adjusted market data with local .parquet fallback resilience."""
     norm_tickers, _ = normalize_tickers(tickers)
+    if len(norm_tickers) < 2:
+        raise ValueError(
+            f"At least 2 distinct valid stock tickers are required; got {norm_tickers}."
+        )
     bench_ticker = infer_benchmark(norm_tickers, benchmark)
     all_symbols = list(dict.fromkeys(norm_tickers + [bench_ticker]))
 
+    active_key = _dataset_digest(norm_tickers, bench_ticker, period)
     close_cache, vol_cache = _cache_paths(norm_tickers, bench_ticker, period)
     source = "yfinance"
     closes: Optional[pd.DataFrame] = None
@@ -195,8 +273,9 @@ def load_market_data(
                 )
                 source = "parquet_stale"
             else:
-                raise RuntimeError(
-                    f"Failed to download market data from yfinance and no local parquet cache found: {yf_exc}"
+                raise ValueError(
+                    f"No valid market data found for tickers {norm_tickers} (yfinance error: {yf_exc}). "
+                    "Please check symbol spelling (e.g., RELIANCE.NS, TCS.NS, AAPL)."
                 ) from yf_exc
 
     stock_closes, stock_volumes, bench_prices, bench_returns, log_returns = sanitize_market_frames(
@@ -206,7 +285,7 @@ def load_market_data(
         benchmark=bench_ticker,
     )
 
-    return MarketBundle(
+    bundle = MarketBundle(
         close_prices=stock_closes,
         volumes=stock_volumes,
         log_returns=log_returns,
@@ -217,6 +296,16 @@ def load_market_data(
         period=period,
         source=source,
     )
+    snap_path = _export_visualization_snapshot(bundle, active_key=active_key)
+    if snap_path is not None:
+        bundle.snapshot_path = str(snap_path)
+    prune_all_snapshots(
+        cache_dir=_get_cache_dir(),
+        keep=settings.MAX_SNAPSHOTS,
+        snapshot_subdir=settings.SNAPSHOT_HISTORY_DIR,
+        active_key=active_key,
+    )
+    return bundle
 
 
 def build_bundle_from_frames(
